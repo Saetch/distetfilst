@@ -105,7 +105,7 @@ async fn main() {
     let hn_clone = host_name.clone();
     let app = axum::Router::new()
         .route("/", get(|| async move { hn_clone }))
-        .route("/establish_connection/{name}/{isAnchor}", post(establish_connection))
+        .route("/establish_connection/{isAnchor}/{name}", post(establish_connection))
         .route("/get_connections", get(get_connections))
         .route("/is_connection_allowed", get(is_connection_allowed))
         .with_state(state.clone());
