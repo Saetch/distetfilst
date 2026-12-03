@@ -51,7 +51,10 @@ async fn main() {
         let random_start_index = random::<usize>() % node_list.len();
         for i in 0..node_list.len() {
             let current_index = (random_start_index+i ) % node_list.len();
-            let node = &node_list[current_index];
+            let node = node_list[current_index];
+            if node == host_name{
+                continue;
+            }
             let is_connection_allowed = String::from("http://") +node+":3001/is_connection_allowed/"+&host_name;
             let node_response = client.post(is_connection_allowed).send().await.unwrap();
             if let Ok(response) = node_response.text().await {
@@ -146,5 +149,5 @@ async fn get_connections(state: State<AppState>) -> impl IntoResponse {
 
 async fn is_connection_allowed(state: State<AppState>) -> impl IntoResponse {
     let lock = state.connection_allowed.read().await;
-    format!("{}\n", *lock)
+    format!("{:?}\n", *lock)
 }
