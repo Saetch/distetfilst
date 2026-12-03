@@ -105,5 +105,5 @@ async fn get_all_connections(State(state): State<AppState>) -> String {
             connections_vec.push(node.to_owned() + " - " + reply);
         }
     }
-    return connections_vec.join("\n");
+    connections_vec.join("\n")
 }
