@@ -7,8 +7,7 @@ use axum::{
 use axum::extract::{Path, State};
 use axum::routing::post;
 use rustc_hash::FxHashSet;
-use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, SemaphorePermit};
-use tokio::task::yield_now;
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 
 type SharedNodeSet = Arc<RwLock<FxHashSet<String>>>;
 
@@ -35,6 +34,7 @@ async fn main() {
         .route("/signup/{name}", post(signup))
         .route("/delete_node/{name}", post(delete_node))
         .route("/connection_completed/{name}", post(connection_completed))
+        .route("/get_all_connections", get(get_all_connections))
         .with_state(state);
 
     // run our app with hyper, listening globally on port 3000
@@ -92,4 +92,18 @@ async fn delete_node(State(state): State<AppState>, Path(name): Path<String>) ->
         result.push_str(item);
     }
     result
+}
+
+async fn get_all_connections(State(state): State<AppState>) -> String {
+    let mut connections_vec = Vec::new();
+    let mut lock = state.connected_nodes.read().await;
+    for node in lock.iter() {
+        let node_request = String::from("http://") +node+":3001/get_connections";
+        let client = reqwest::Client::new();
+        let replies = client.get(node_request).send().await.unwrap().text().await.unwrap();
+        for reply in replies.split(", ") {
+            connections_vec.push(node.to_owned() + reply);
+        }
+    }
+    return connections_vec.join("\n");
 }
