@@ -57,10 +57,8 @@ async fn main() {
             if node == host_name{
                 continue;
             }
-            let is_connection_allowed = String::from("http://") +node+":3001/is_connection_allowed/"+&host_name;
-
+            let is_connection_allowed = String::from("http://") +node+":3001/is_connection_allowed/";
             let node_response = client.get(is_connection_allowed).send().await.unwrap();
-            println!("{} -> {:?}", node, node_response);
             if let Ok(response) = node_response.text().await {
                 let parse = response.trim().parse();
                 let mut connection_allowed = false;
