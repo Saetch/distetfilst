@@ -56,7 +56,7 @@ async fn main() {
                 continue;
             }
             let is_connection_allowed = String::from("http://") +node+":3001/is_connection_allowed/"+&host_name;
-            let node_response = client.post(is_connection_allowed).send().await.unwrap();
+            let node_response = client.get(is_connection_allowed).send().await.unwrap();
             if let Ok(response) = node_response.text().await {
                 println!("{}", response);
                 let parse = response.trim().parse();
