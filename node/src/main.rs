@@ -53,7 +53,7 @@ async fn main() {
             let current_index = random_start_index+i % connected_nodes.len();
             let node = &connected_nodes[current_index];
             let is_connection_allowed = String::from("http://") +node+":3001/is_connection_allowed/"+&host_name;
-            let node_response = client.post(connected_nodes[random_start_index].clone()).send().await.unwrap();
+            let node_response = client.post(is_connection_allowed).send().await.unwrap();
             if let Ok(response) = node_response.text().await {
                 let parse = response.trim().parse();
                 let mut connection_allowed = false;
