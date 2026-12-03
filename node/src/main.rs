@@ -58,9 +58,10 @@ async fn main() {
                 continue;
             }
             let is_connection_allowed = String::from("http://") +node+":3001/is_connection_allowed/"+&host_name;
+
             let node_response = client.get(is_connection_allowed).send().await.unwrap();
+            println!("{} -> {:?}", node, node_response);
             if let Ok(response) = node_response.text().await {
-                println!("{}", response);
                 let parse = response.trim().parse();
                 let mut connection_allowed = false;
                 match parse {
@@ -114,7 +115,7 @@ async fn main() {
     axum::serve(listener, app).await.unwrap();
 }
 
-async fn establish_connection(state: State<AppState>, Path((name, isAnchor)): Path<(String,bool)>) -> impl IntoResponse {
+async fn establish_connection(state: State<AppState>, Path((isAnchor, name)): Path<(bool, String)>) -> impl IntoResponse {
 
     let mut allowed_lock = state.connection_allowed.write().await;
     if !*allowed_lock && isAnchor {
