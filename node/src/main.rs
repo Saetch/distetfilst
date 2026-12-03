@@ -50,11 +50,12 @@ async fn main() {
     }else {
         let random_start_index = random::<usize>() % node_list.len();
         for i in 0..node_list.len() {
-            let current_index = random_start_index+i % node_list.len();
+            let current_index = (random_start_index+i ) % node_list.len();
             let node = &node_list[current_index];
             let is_connection_allowed = String::from("http://") +node+":3001/is_connection_allowed/"+&host_name;
             let node_response = client.post(is_connection_allowed).send().await.unwrap();
             if let Ok(response) = node_response.text().await {
+                println!("{}", response);
                 let parse = response.trim().parse();
                 let mut connection_allowed = false;
                 match parse {
