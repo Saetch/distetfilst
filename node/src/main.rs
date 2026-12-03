@@ -101,6 +101,7 @@ async fn establish_connection(state: State<AppState>, Path(name): Path<String>) 
         }
         println!("Disconnecting node {} from node {}", &lock[node_to_disconnect], &name);
         state.http_client.post("http://".to_string() + &lock[node_to_disconnect]+":3001/disconnect_from/"+&state.name).send().await.unwrap();
+        lock.remove(node_to_disconnect);
     }
     lock.push(name);
     Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
