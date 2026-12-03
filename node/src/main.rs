@@ -47,6 +47,8 @@ async fn main() {
             }
             connected_nodes.push(node.to_string());
         }
+    }else {
+
     }
 
 
@@ -71,7 +73,7 @@ async fn main() {
     let hn_clone = host_name.clone();
     let app = axum::Router::new()
         .route("/", get(|| async move { hn_clone }))
-        .route("/establish_connection/{name}", post(establish_connection))
+        .route("/establish_connection/{name}/{isAnchor}", post(establish_connection))
         .route("/get_connections", get(get_connections))
         .route("/is_connection_allowed", get(is_connection_allowed))
         .with_state(state.clone());
@@ -80,12 +82,14 @@ async fn main() {
     axum::serve(listener, app).await.unwrap();
 }
 
-async fn establish_connection(state: State<AppState>, Path(name): Path<String>) -> impl IntoResponse {
-    let allowed_lock = state.connection_allowed.read().await;
+async fn establish_connection(state: State<AppState>, Path(name): Path<String>, Path(isAnchor): Path<bool>) -> impl IntoResponse {
+
+    let mut allowed_lock = state.connection_allowed.write().await;
     if !*allowed_lock {
         let response = Response::builder().status(StatusCode::CONFLICT).body(Body::from("No connection allowed!")).unwrap();
         return response;
     }
+    *allowed_lock = true;
     drop(allowed_lock);
     let mut lock = state.connected_nodes.write().await;
     if lock.contains(&name) {
