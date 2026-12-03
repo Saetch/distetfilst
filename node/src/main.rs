@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -26,7 +27,11 @@ async fn main() {
     println!("Bootstrap target: {}", bootstrap_target);
     let client = reqwest::Client::new();
     let bootstrap_target_signup = bootstrap_target.clone()+"signup/"+&host_name;
-    let mut response = client.post(&bootstrap_target_signup).send().await.unwrap();
+    let mut response = client.post(&bootstrap_target_signup).timeout(Duration::from_hours(2)).send().await;
+    while let Err(_) = response {
+        response = client.post(&bootstrap_target_signup).timeout(Duration::from_hours(2)).send().await;
+    }
+    let mut response = response.unwrap();
     while response.status() != reqwest::StatusCode::OK {
         response = client.post(&bootstrap_target_signup).send().await.unwrap();
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -40,7 +45,10 @@ async fn main() {
         for node in node_list {
             if node == host_name { continue; }
             let establish_connection = String::from("http://") +node+":3001/establish_connection/false/"+&host_name;
+            println!("Connecting to {}", establish_connection);
+
             let node_response = client.post(establish_connection).send().await.unwrap();
+            println!("Response: {:?}", node_response);
             if node_response.status() != reqwest::StatusCode::OK {
                 println!("Failed to establish connection to node {}", node);
                 eprintln!("Status: {}", node_response.status());
@@ -57,9 +65,11 @@ async fn main() {
             if node == host_name{
                 continue;
             }
-            let is_connection_allowed = String::from("http://") +node+":3001/is_connection_allowed/";
+            let is_connection_allowed = String::from("http://") +node+":3001/is_connection_allowed";
             let node_response = client.get(is_connection_allowed).send().await.unwrap();
+            println!("Response: {:?}", node_response);
             if let Ok(response) = node_response.text().await {
+                println!("Response: {:?}", response);
                 let parse = response.trim().parse();
                 let mut connection_allowed = false;
                 match parse {
@@ -76,7 +86,30 @@ async fn main() {
                         continue;
                     }
                     connected_nodes.push(node.to_string());
+                    let node_pool_to_steal = String::from("http://") +node+":3001/get_connections";
+                    let node_response = client.get(node_pool_to_steal).send().await;
+                    if let Ok(response) = node_response {
+                        if let Ok(content) = response.text().await {
+                            println!("Content: {:?}", content);
+                            let nodes_to_steal = content.split(", ").collect::<Vec<&str>>();
+                            let node1 = nodes_to_steal.get(0).unwrap();
+                            let node2 = nodes_to_steal.get(1).unwrap();
+                            let node1_connection = String::from("http://") +node1+":3001/establish_connection/false/"+&host_name;
+                            let node2_connection = String::from("http://") +node2+":3001/establish_connection/false/"+&host_name;
+                            let fut1 = client.get(node1_connection).send();
+                            let fut2 = client.get(node2_connection).send();
+                            let (node_response1, node_response2) = tokio::join!(fut1, fut2);
+                            if let Ok(response) = node_response1 {
+                                if let Ok(response2) = node_response2 {
 
+                                    connected_nodes.push(node1.to_string());
+                                    connected_nodes.push(node2.to_string());
+                                    break;
+                                }
+
+                            }
+                        }
+                    }
                 }
             }
         }

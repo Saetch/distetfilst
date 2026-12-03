@@ -102,7 +102,7 @@ async fn get_all_connections(State(state): State<AppState>) -> String {
         let client = reqwest::Client::new();
         let replies = client.get(node_request).send().await.unwrap().text().await.unwrap();
         for reply in replies.split(", ") {
-            connections_vec.push(node.to_owned() + reply);
+            connections_vec.push(node.to_owned() + " - " + reply);
         }
     }
     return connections_vec.join("\n");
