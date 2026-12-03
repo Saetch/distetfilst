@@ -39,10 +39,12 @@ async fn main() {
     if node_list.len() < 5 {
         for node in node_list {
             if node == host_name { continue; }
-            let establish_connection = String::from("http://") +node+":3001/establish_connection/false"+&host_name;
+            let establish_connection = String::from("http://") +node+":3001/establish_connection/false/"+&host_name;
             let node_response = client.post(establish_connection).send().await.unwrap();
             if node_response.status() != reqwest::StatusCode::OK {
                 println!("Failed to establish connection to node {}", node);
+                eprintln!("Status: {}", node_response.status());
+                eprintln!("Content: {}", node_response.text().await.unwrap());
                 continue;
             }
             connected_nodes.push(node.to_string());
@@ -68,7 +70,7 @@ async fn main() {
                     Err(e) => {eprintln!("Failed to parse node response for allowed connection {}: {}", node, e);}
                 }
                 if connection_allowed {
-                    let establish_connection = String::from("http://") +node+":3001/establish_connection/true"+&host_name;
+                    let establish_connection = String::from("http://") +node+":3001/establish_connection/true/"+&host_name;
                     let node_response = client.post(establish_connection).send().await.unwrap();
                     if node_response.status() != reqwest::StatusCode::OK {
                         println!("Failed to establish connection to node {}", node);
@@ -112,14 +114,16 @@ async fn main() {
     axum::serve(listener, app).await.unwrap();
 }
 
-async fn establish_connection(state: State<AppState>, Path(name): Path<String>, Path(isAnchor): Path<bool>) -> impl IntoResponse {
+async fn establish_connection(state: State<AppState>, Path((name, isAnchor)): Path<(String,bool)>) -> impl IntoResponse {
 
     let mut allowed_lock = state.connection_allowed.write().await;
-    if !*allowed_lock {
-        let response = Response::builder().status(StatusCode::CONFLICT).body(Body::from("No connection allowed!")).unwrap();
+    if !*allowed_lock && isAnchor {
+        let response = Response::builder().status(StatusCode::CONFLICT).body(Body::from("No anchor connection allowed!")).unwrap();
         return response;
     }
-    *allowed_lock = true;
+    if isAnchor {
+        *allowed_lock = false;
+    }
     drop(allowed_lock);
     let mut lock = state.connected_nodes.write().await;
     if lock.contains(&name) {
