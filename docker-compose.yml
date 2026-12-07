@@ -15,6 +15,9 @@ services:
     depends_on:
       - bootstrap
       - nats-seed
+    environment:
+      LOG_FORMAT: text
+      RUST_LOG: "info,tower_http=debug"
 
   bootstrap:
     container_name: bootstrap_container
