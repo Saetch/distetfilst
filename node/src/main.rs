@@ -353,7 +353,7 @@ async fn is_connection_allowed(state: State<AppState>) -> impl IntoResponse {
 
 async fn map_connections(state: State<AppState>, Path((uuid, caller, already_visited_nodes)): Path<(String, String, String)>) -> impl IntoResponse {
     let mut lock = state.connection_map.write().await;
-    let mut already_visited_nodes = already_visited_nodes.split(", ").map(|node| node.to_string()).collect::<Vec<String>>();
+    let mut already_visited_nodes = already_visited_nodes.split(",").map(|node| node.to_string()).collect::<Vec<String>>();
     let currently_connected_nodes = state.connected_nodes.read().await;
     let mut nodes_to_forward_to = Vec::new();
     for node in currently_connected_nodes.iter() {
@@ -372,6 +372,7 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
     };
     lock.push(delegate);
     already_visited_nodes.push(state.name.clone());
+    drop(lock);
     for node in nodes_to_forward_to {
         let node_connection = String::from("http://") +&node+":3001/map_connections/"+&uuid+"/"+&caller+"/"+&already_visited_nodes.join(",");
         println!("Forwarding connection to node {}", node);
