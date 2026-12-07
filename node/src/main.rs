@@ -13,6 +13,8 @@ use rand::random;
 use reqwest::Client;
 use rustc_hash::FxHashMap;
 use tokio::time::{sleep, Instant};
+use tower_http::trace::TraceLayer;
+use tracing_subscriber::EnvFilter;
 
 type SharedStringVector = Arc<RwLock<Vec<String>>>;
 
@@ -36,6 +38,10 @@ struct AppState {
 
 #[tokio::main (flavor = "current_thread")]
 async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env())
+        .with_ansi(false)
+        .init();
     let host_name = std::env::var("HOSTNAME").unwrap();
     let bootstrap_target = std::env::var("BOOTSTRAP_TARGET").unwrap_or("http://bootstrap_container:3000/".to_string());
     let nats_target = std::env::var("NATS_TARGET").unwrap_or("nats-seed:4222".to_string());
@@ -231,6 +237,7 @@ async fn main() {
         .route("/is_connection_allowed", get(is_connection_allowed))
         .route("/disconnect_from/{name}", post(disconnect_from))
         .route("/map_connections/{uuid}/{caller}/{already_visited_nodes}", post(map_connections))
+        .layer(TraceLayer::new_for_http())
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3001").await.unwrap();
     let elapsed = start_time.elapsed();

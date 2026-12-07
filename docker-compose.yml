@@ -25,7 +25,9 @@ services:
       - node-network
     volumes:
       - bootstrap-volume:/data
-
+    environment:
+      LOG_FORMAT: text
+      RUST_LOG: "info,tower_http=debug"
 
   nats-seed:
     image: nats:latest
