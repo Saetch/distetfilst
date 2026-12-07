@@ -7,13 +7,22 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures::future::join_all;
 use futures::stream::FuturesUnordered;
-use futures::StreamExt;
 use tokio::sync::RwLock;
 use rand::random;
 use reqwest::Client;
+use rustc_hash::FxHashMap;
 use tokio::time::{sleep, Instant};
 
 type SharedStringVector = Arc<RwLock<Vec<String>>>;
+
+#[derive(Debug, Clone)]
+struct NetworkMappingDelegates {
+    pub caller: String,
+    pub uuid: String,
+    pub forwarded_nodes: Vec<String>,
+    pub collected_replies: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 struct AppState {
     pub name: String,
@@ -21,6 +30,7 @@ struct AppState {
     pub nats_client: async_nats::Client,
     pub connection_allowed: Arc<RwLock<bool>>,
     pub http_client: reqwest::Client,
+    pub connection_map: Arc<RwLock<Vec<NetworkMappingDelegates>>>
 }
 
 #[tokio::main (flavor = "current_thread")]
@@ -171,7 +181,6 @@ async fn main() {
 
 
 
-
     // --------------
     let start_time = Instant::now();
 
@@ -210,6 +219,7 @@ async fn main() {
         nats_client,
         connection_allowed: Arc::new(RwLock::new(true)),
         http_client: client.clone(),
+        connection_map: Arc::new(RwLock::new(Vec::new())),
     };
     println!("{:?}",state.connected_nodes.read().await);
     let hn_clone = host_name.clone();
@@ -219,6 +229,7 @@ async fn main() {
         .route("/get_connections", get(get_connections))
         .route("/is_connection_allowed", get(is_connection_allowed))
         .route("/disconnect_from/{name}", post(disconnect_from))
+        .route("/map_connections/{uuid}/{caller}/{already_visited_nodes}", post(map_connections))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3001").await.unwrap();
     let elapsed = start_time.elapsed();
@@ -330,4 +341,33 @@ async fn get_connections(state: State<AppState>) -> impl IntoResponse {
 async fn is_connection_allowed(state: State<AppState>) -> impl IntoResponse {
     let lock = state.connection_allowed.read().await;
     format!("{:?}\n", *lock)
+}
+
+async fn map_connections(state: State<AppState>, Path((uuid, caller, already_visited_nodes)): Path<(String, String, String)>) -> impl IntoResponse {
+    let mut lock = state.connection_map.write().await;
+    let mut already_visited_nodes = already_visited_nodes.split(", ").map(|node| node.to_string()).collect::<Vec<String>>();
+    let currently_connected_nodes = state.connected_nodes.read().await;
+    let mut nodes_to_forward_to = Vec::new();
+    for node in currently_connected_nodes.iter() {
+        if !already_visited_nodes.contains(node) {
+            nodes_to_forward_to.push(node.to_string());
+        }
+    }
+    if nodes_to_forward_to.len() == 0 {
+        todo!("Implement halting condition and return workflow")
+    }
+    let delegate = NetworkMappingDelegates{
+        caller: caller.clone(),
+        uuid: uuid.clone(),
+        forwarded_nodes: nodes_to_forward_to.clone(),
+        collected_replies: vec![],
+    };
+    lock.push(delegate);
+    already_visited_nodes.push(state.name.clone());
+    for node in nodes_to_forward_to {
+        let node_connection = String::from("http://") +&node+":3001/map_connections/"+&uuid+"/"+&caller+"/"+&already_visited_nodes.join(",");
+        println!("Forwarding connection to node {}", node);
+        state.http_client.post(&node_connection).send().await.unwrap();
+    }
+    Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
 }
