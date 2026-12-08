@@ -304,7 +304,7 @@ async fn check_if_connection_allowed(
     (allowed, node.to_string())
 }
 
-async fn establish_connection(state: State<AppState>, Path((isAnchor, name)): Path<(bool, String)>) -> impl IntoResponse {
+async fn establish_connection(State(state): State<AppState>, Path((isAnchor, name)): Path<(bool, String)>) -> impl IntoResponse {
 
     let mut allowed_lock = state.connection_allowed.write().await;
     if !*allowed_lock && isAnchor {
@@ -327,19 +327,29 @@ async fn establish_connection(state: State<AppState>, Path((isAnchor, name)): Pa
         if node_to_disconnect==lock.len() {
             node_to_disconnect = 0;
         }
+
         println!("Disconnecting node {} from node {}", &lock[node_to_disconnect], &state.name);
         let name_connected = lock[node_to_disconnect].clone();
-        drop(lock);
-        let response = state.http_client.post("http://".to_string() + &name_connected+":3001/disconnect_from/"+&state.name).send().await.unwrap();
-        let mut lock  = state.connected_nodes.write().await;
+        let disconnect_allowed = has_indirect_path(&state, name_connected.clone()).await;
+        if disconnect_allowed {
+            let response = state.http_client.post("http://".to_string() + &name_connected+":3001/disconnect_from/"+&state.name).send().await.unwrap();
+            if response.status() == StatusCode::OK{
+                lock.retain(|node| node != &name_connected);
+            }
+        }
         lock.push(name.clone());
-        if response.status() == StatusCode::OK{
-            lock.retain(|node| node != &name_connected);        }
+
+
     }else {
         lock.push(name.clone());
     }
 
     Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
+}
+
+async fn has_indirect_path(state: &AppState, name_connected: String) -> bool {
+    let connected_nodes_without_direct_path_to_provided_node = dispatch_network_scan(state, vec![name_connected.clone()]).await;
+    connected_nodes_without_direct_path_to_provided_node.contains(&name_connected)
 }
 
 async fn disconnect_from(state: State<AppState>, Path(name): Path<String>) -> impl IntoResponse {
@@ -362,6 +372,43 @@ async fn get_connections(state: State<AppState>) -> impl IntoResponse {
 async fn is_connection_allowed(state: State<AppState>) -> impl IntoResponse {
     let lock = state.connection_allowed.read().await;
     format!("{:?}\n", *lock)
+}
+async fn dispatch_network_scan(state: &AppState, ignored_connections: Vec<String>) -> Vec<String> {
+    let mut lock = state.connection_map.write().await;
+    let currently_connected_nodes = state.connected_nodes.read().await;
+    let mut nodes_to_forward_to = Vec::new();
+    for node in currently_connected_nodes.iter() {
+        nodes_to_forward_to.push(node.to_string());
+    }
+    if nodes_to_forward_to.len() == 0 {
+        return vec![state.name.clone()];
+    }
+    let (sender, receiver) = flume::bounded(1);
+    let caller = Caller::Channel(sender);
+    let uuid = String::from(Uuid::new_v4());
+
+    let mut already_visited_nodes = vec![state.name.clone()];
+    let mut forwarded_nodes = Vec::new();
+    for node in nodes_to_forward_to {
+        if ignored_connections.contains(&node) {
+            continue;
+        }
+        let node_connection = String::from("http://") +&node+":3001/map_connections/"+&uuid+"/"+&state.name.clone()+"/"+&already_visited_nodes.join(",");
+        println!("Forwarding connection to node {}", node);
+        forwarded_nodes.push(node);
+        state.http_client.post(&node_connection).send().await.unwrap();
+    }
+    let delegate = NetworkMappingDelegates{
+        caller: caller.clone(),
+        uuid: uuid.clone(),
+        forwarded_nodes,
+        collected_replies: vec![],
+    };
+    lock.push(delegate);
+    drop(lock);
+
+    let result  = receiver.recv_async().await.unwrap();
+    return result;
 }
 
 async fn map_connections(state: State<AppState>, Path((uuid, caller, already_visited_nodes)): Path<(String, String, String)>) -> impl IntoResponse {
@@ -400,34 +447,8 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
     Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
 }
 
-async fn scan_network(state: State<AppState>) -> impl IntoResponse {
-    let mut lock = state.connection_map.write().await;
-    let currently_connected_nodes = state.connected_nodes.read().await;
-    let mut nodes_to_forward_to = Vec::new();
-    for node in currently_connected_nodes.iter() {
-        nodes_to_forward_to.push(node.to_string());
-    }
-    if nodes_to_forward_to.len() == 0 {
-        return (StatusCode::OK, Json([&state.name])).into_response();
-    }
-    let (sender, receiver) = flume::bounded(1);
-    let caller = Caller::Channel(sender);
-    let uuid = String::from(Uuid::new_v4());
-    let delegate = NetworkMappingDelegates{
-        caller: caller.clone(),
-        uuid: uuid.clone(),
-        forwarded_nodes: nodes_to_forward_to.clone(),
-        collected_replies: vec![],
-    };
-    lock.push(delegate);
-    let mut already_visited_nodes = vec![state.name.clone()];
-    drop(lock);
-    for node in nodes_to_forward_to {
-        let node_connection = String::from("http://") +&node+":3001/map_connections/"+&uuid+"/"+&state.name.clone()+"/"+&already_visited_nodes.join(",");
-        println!("Forwarding connection to node {}", node);
-        state.http_client.post(&node_connection).send().await.unwrap();
-    }
-    let result  = receiver.recv_async().await.unwrap();
+async fn scan_network(State(state): State<AppState>) -> impl IntoResponse {
+    let result = dispatch_network_scan(&state, Vec::default()).await;
     return (StatusCode::OK, Json(result)).into_response();
 }
 async fn reply_map_connections(state: State<AppState>, Path((uuid, caller, already_visited_nodes)): Path<(String, String, String)>) -> impl IntoResponse {
