@@ -17,6 +17,7 @@ use reqwest::Client;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use tokio::time::{sleep, Instant};
+use tower_http::follow_redirect::policy::PolicyExt;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -330,15 +331,19 @@ async fn establish_connection(State(state): State<AppState>, Path((isAnchor, nam
 
         println!("Disconnecting node {} from node {}", &lock[node_to_disconnect], &state.name);
         let name_connected = lock[node_to_disconnect].clone();
-        let disconnect_allowed = has_indirect_path(&state, name_connected.clone(), &lock).await;
+        lock.push(name.clone());
+        drop(lock);
+        let disconnect_allowed = has_indirect_path(&state, name_connected.clone()).await;
+
         if disconnect_allowed {
             let response = state.http_client.post("http://".to_string() + &name_connected+":3001/disconnect_from/"+&state.name).send().await.unwrap();
+            let mut lock = state.connected_nodes.write().await;
+
             if response.status() == StatusCode::OK{
                 lock.retain(|node| node != &name_connected);
             }
+            drop(lock);
         }
-        lock.push(name.clone());
-
 
     }else {
         lock.push(name.clone());
@@ -347,9 +352,9 @@ async fn establish_connection(State(state): State<AppState>, Path((isAnchor, nam
     Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
 }
 
-async fn has_indirect_path(state: &AppState, name_connected: String, lock: &RwLockWriteGuard<'_, Vec<String>>) -> bool {
+async fn has_indirect_path(state: &AppState, name_connected: String) -> bool {
 
-    let connected_nodes_without_direct_path_to_provided_node = dispatch_network_scan(state, vec![name_connected.clone()], &lock).await;
+    let connected_nodes_without_direct_path_to_provided_node = dispatch_network_scan(state, vec![name_connected.clone()]).await;
     connected_nodes_without_direct_path_to_provided_node.contains(&name_connected)
 }
 
@@ -374,7 +379,8 @@ async fn is_connection_allowed(state: State<AppState>) -> impl IntoResponse {
     let lock = state.connection_allowed.read().await;
     format!("{:?}\n", *lock)
 }
-async fn dispatch_network_scan(state: &AppState, ignored_connections: Vec<String>, currently_connected_nodes: &RwLockWriteGuard<'_, Vec<String>>) -> Vec<String> {
+async fn dispatch_network_scan(state: &AppState, ignored_connections: Vec<String>) -> Vec<String> {
+    let currently_connected_nodes = state.connected_nodes.read().await;
     let mut lock = state.connection_map.write().await;
     let mut nodes_to_forward_to = Vec::new();
     for node in currently_connected_nodes.iter() {
@@ -389,23 +395,32 @@ async fn dispatch_network_scan(state: &AppState, ignored_connections: Vec<String
 
     let mut already_visited_nodes = vec![state.name.clone()];
     let mut forwarded_nodes = Vec::new();
+
     for node in nodes_to_forward_to {
+        if ignored_connections.contains(&node) {
+            continue;
+        }
+        forwarded_nodes.push(node);
+
+    }
+    let delegate = NetworkMappingDelegates{
+        caller: caller.clone(),
+        uuid: uuid.clone(),
+        forwarded_nodes: forwarded_nodes.clone(),
+        collected_replies: vec![],
+    };
+    lock.push(delegate);
+    drop(lock);
+
+    for node in forwarded_nodes {
         if ignored_connections.contains(&node) {
             continue;
         }
         let node_connection = String::from("http://") +&node+":3001/map_connections/"+&uuid+"/"+&state.name.clone()+"/"+&already_visited_nodes.join(",");
         println!("Forwarding connection to node {}", node);
-        forwarded_nodes.push(node);
-        state.http_client.post(&node_connection).send().await.unwrap();
+        dispatch_http_post(&state.http_client, node_connection);
     }
-    let delegate = NetworkMappingDelegates{
-        caller: caller.clone(),
-        uuid: uuid.clone(),
-        forwarded_nodes,
-        collected_replies: vec![],
-    };
-    lock.push(delegate);
-    drop(lock);
+
 
     let result  = receiver.recv_async().await.unwrap();
     return result;
@@ -448,8 +463,7 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
 }
 
 async fn scan_network(State(state): State<AppState>) -> impl IntoResponse {
-    let lock = state.connected_nodes.write().await;
-    let result = dispatch_network_scan(&state, Vec::default(), &lock).await;
+    let result = dispatch_network_scan(&state, Vec::default()).await;
     return (StatusCode::OK, Json(result)).into_response();
 }
 async fn reply_map_connections(state: State<AppState>, Path((uuid, caller, already_visited_nodes)): Path<(String, String, String)>) -> impl IntoResponse {
@@ -492,4 +506,23 @@ async fn reply_map_connections(state: State<AppState>, Path((uuid, caller, alrea
     }
     drop(lock);
     Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
+}
+
+
+fn dispatch_http_post(client: &Client, url: String) {
+    let client = client.clone();
+    tokio::spawn(async move {
+        if let Err(e) = client.post(url).send().await {
+            eprintln!("Dispatch failed: {:?}", e);
+        }
+    });
+}
+
+fn dispatch_http_get(client: &Client, url: String) {
+    let client = client.clone();
+    tokio::spawn(async move {
+        if let Err(e) = client.get(url).send().await {
+            eprintln!("Dispatch failed: {:?}", e);
+        }
+    });
 }
