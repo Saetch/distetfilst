@@ -381,7 +381,7 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
     already_visited_nodes.push(state.name.clone());
     drop(lock);
     for node in nodes_to_forward_to {
-        let node_connection = String::from("http://") +&node+":3001/map_connections/"+&uuid+"/"+&caller+"/"+&already_visited_nodes.join(",");
+        let node_connection = String::from("http://") +&node+":3001/map_connections/"+&uuid+"/"+&state.name.clone()+"/"+&already_visited_nodes.join(",");
         println!("Forwarding connection to node {}", node);
         state.http_client.post(&node_connection).send().await.unwrap();
     }
