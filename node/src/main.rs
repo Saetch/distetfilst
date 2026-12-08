@@ -4,6 +4,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::Json;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use flume::Sender;
@@ -407,7 +408,7 @@ async fn scan_network(state: State<AppState>) -> impl IntoResponse {
         nodes_to_forward_to.push(node.to_string());
     }
     if nodes_to_forward_to.len() == 0 {
-        return Response::builder().status(StatusCode::OK).body(serde_json::to_string(&vec![&state.name]).unwrap()).unwrap();
+        return (StatusCode::OK, Json([&state.name])).into_response();
     }
     let (sender, receiver) = flume::bounded(1);
     let caller = Caller::Channel(sender);
@@ -427,7 +428,7 @@ async fn scan_network(state: State<AppState>) -> impl IntoResponse {
         state.http_client.post(&node_connection).send().await.unwrap();
     }
     let result  = receiver.recv_async().await.unwrap();
-    return Response::builder().status(StatusCode::OK).body(serde_json::to_string(&result).unwrap()).unwrap();
+    return (StatusCode::OK, Json(result)).into_response();
 }
 async fn reply_map_connections(state: State<AppState>, Path((uuid, caller, already_visited_nodes)): Path<(String, String, String)>) -> impl IntoResponse {
     let mut lock = state.connection_map.write().await;
