@@ -14,20 +14,23 @@ use tokio::sync::RwLock;
 use rand::random;
 use reqwest::Client;
 use rustc_hash::FxHashMap;
+use serde::Serialize;
 use tokio::time::{sleep, Instant};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
 type SharedStringVector = Arc<RwLock<Vec<String>>>;
 
 #[derive(Debug, Clone)]
 struct NetworkMappingDelegates {
-    pub caller: String,
+    pub caller: Caller,
     pub uuid: String,
     pub forwarded_nodes: Vec<String>,
     pub collected_replies: Vec<String>,
 }
 
+#[derive(Debug,Clone)]
 pub enum Caller{
     Node(String),
     Channel(Sender<Vec<String>>),
@@ -378,6 +381,7 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
         println!("Reply for mapping request to node {} was {}", caller, success);
         return Response::builder().status(success).body(Body::empty()).unwrap();
     }
+    let caller = Caller::Node(caller);
     let delegate = NetworkMappingDelegates{
         caller: caller.clone(),
         uuid: uuid.clone(),
@@ -396,7 +400,34 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
 }
 
 async fn scan_network(state: State<AppState>) -> impl IntoResponse {
-
+    let mut lock = state.connection_map.write().await;
+    let currently_connected_nodes = state.connected_nodes.read().await;
+    let mut nodes_to_forward_to = Vec::new();
+    for node in currently_connected_nodes.iter() {
+        nodes_to_forward_to.push(node.to_string());
+    }
+    if nodes_to_forward_to.len() == 0 {
+        return Response::builder().status(StatusCode::OK).body(serde_json::to_string(&vec![&state.name]).unwrap()).unwrap();
+    }
+    let (sender, receiver) = flume::bounded(1);
+    let caller = Caller::Channel(sender);
+    let uuid = String::from(Uuid::new_v4());
+    let delegate = NetworkMappingDelegates{
+        caller: caller.clone(),
+        uuid: uuid.clone(),
+        forwarded_nodes: nodes_to_forward_to.clone(),
+        collected_replies: vec![],
+    };
+    lock.push(delegate);
+    let mut already_visited_nodes = vec![state.name.clone()];
+    drop(lock);
+    for node in nodes_to_forward_to {
+        let node_connection = String::from("http://") +&node+":3001/map_connections/"+&uuid+"/"+&state.name.clone()+"/"+&already_visited_nodes.join(",");
+        println!("Forwarding connection to node {}", node);
+        state.http_client.post(&node_connection).send().await.unwrap();
+    }
+    let result  = receiver.recv_async().await.unwrap();
+    return Response::builder().status(StatusCode::OK).body(serde_json::to_string(&result).unwrap()).unwrap();
 }
 async fn reply_map_connections(state: State<AppState>, Path((uuid, caller, already_visited_nodes)): Path<(String, String, String)>) -> impl IntoResponse {
     let mut lock = state.connection_map.write().await;
@@ -414,12 +445,20 @@ async fn reply_map_connections(state: State<AppState>, Path((uuid, caller, alrea
                 delegate.collected_replies.dedup();
 
                 let caller = delegate.caller.clone();
-                let request_string= format!("http://{}:3001/reply_map_connections/{}/{}/{}", caller, uuid, state.name, delegate.collected_replies.join(","));
+                match caller {
+                    Caller::Node(caller) => {
+                        let request_string= format!("http://{}:3001/reply_map_connections/{}/{}/{}", caller, uuid, state.name, delegate.collected_replies.join(","));
 
-                let response = state.http_client.post(&request_string).send().await.unwrap();
-                println!("Reply for mapping request sent to node {}", caller);
-                let success = response.status();
-                println!("Reply for mapping request to node {} was {}", caller, success);
+                        let response = state.http_client.post(&request_string).send().await.unwrap();
+                        println!("Reply for mapping request sent to node {}", caller);
+                        let success = response.status();
+                        println!("Reply for mapping request to node {} was {}", caller, success);
+                    }
+                    Caller::Channel(channel) => {
+                        channel.send(delegate.collected_replies.clone()).expect("Channel died?!");
+                    }
+                }
+
                 index_to_remove = Some(index);
             }
             break
