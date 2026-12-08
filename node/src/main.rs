@@ -11,7 +11,7 @@ use flume::Sender;
 use futures::future::join_all;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, RwLockWriteGuard};
 use rand::random;
 use reqwest::Client;
 use rustc_hash::FxHashMap;
@@ -330,7 +330,7 @@ async fn establish_connection(State(state): State<AppState>, Path((isAnchor, nam
 
         println!("Disconnecting node {} from node {}", &lock[node_to_disconnect], &state.name);
         let name_connected = lock[node_to_disconnect].clone();
-        let disconnect_allowed = has_indirect_path(&state, name_connected.clone()).await;
+        let disconnect_allowed = has_indirect_path(&state, name_connected.clone(), &lock).await;
         if disconnect_allowed {
             let response = state.http_client.post("http://".to_string() + &name_connected+":3001/disconnect_from/"+&state.name).send().await.unwrap();
             if response.status() == StatusCode::OK{
@@ -347,8 +347,9 @@ async fn establish_connection(State(state): State<AppState>, Path((isAnchor, nam
     Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
 }
 
-async fn has_indirect_path(state: &AppState, name_connected: String) -> bool {
-    let connected_nodes_without_direct_path_to_provided_node = dispatch_network_scan(state, vec![name_connected.clone()]).await;
+async fn has_indirect_path(state: &AppState, name_connected: String, lock: &RwLockWriteGuard<'_, Vec<String>>) -> bool {
+
+    let connected_nodes_without_direct_path_to_provided_node = dispatch_network_scan(state, vec![name_connected.clone()], &lock).await;
     connected_nodes_without_direct_path_to_provided_node.contains(&name_connected)
 }
 
@@ -373,9 +374,8 @@ async fn is_connection_allowed(state: State<AppState>) -> impl IntoResponse {
     let lock = state.connection_allowed.read().await;
     format!("{:?}\n", *lock)
 }
-async fn dispatch_network_scan(state: &AppState, ignored_connections: Vec<String>) -> Vec<String> {
+async fn dispatch_network_scan(state: &AppState, ignored_connections: Vec<String>, currently_connected_nodes: &RwLockWriteGuard<'_, Vec<String>>) -> Vec<String> {
     let mut lock = state.connection_map.write().await;
-    let currently_connected_nodes = state.connected_nodes.read().await;
     let mut nodes_to_forward_to = Vec::new();
     for node in currently_connected_nodes.iter() {
         nodes_to_forward_to.push(node.to_string());
@@ -448,7 +448,8 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
 }
 
 async fn scan_network(State(state): State<AppState>) -> impl IntoResponse {
-    let result = dispatch_network_scan(&state, Vec::default()).await;
+    let lock = state.connected_nodes.write().await;
+    let result = dispatch_network_scan(&state, Vec::default(), &lock).await;
     return (StatusCode::OK, Json(result)).into_response();
 }
 async fn reply_map_connections(state: State<AppState>, Path((uuid, caller, already_visited_nodes)): Path<(String, String, String)>) -> impl IntoResponse {
