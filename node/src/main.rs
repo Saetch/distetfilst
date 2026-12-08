@@ -1,3 +1,4 @@
+use std::fmt::format;
 use std::sync::Arc;
 use std::time::Duration;
 use axum::body::Body;
@@ -237,6 +238,7 @@ async fn main() {
         .route("/is_connection_allowed", get(is_connection_allowed))
         .route("/disconnect_from/{name}", post(disconnect_from))
         .route("/map_connections/{uuid}/{caller}/{already_visited_nodes}", post(map_connections))
+        .route("/reply_map_connections/{uuid}/{caller}/{already_visited_nodes}", post(reply_map_connections))
         .layer(TraceLayer::new_for_http())
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3001").await.unwrap();
@@ -362,7 +364,12 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
         }
     }
     if nodes_to_forward_to.len() == 0 {
-        todo!("Implement halting condition and return workflow")
+        let request_string= format!("http://{}:3001/reply_map_connections/{}/{}/{}", caller, uuid, state.name, state.name);
+        let response = state.http_client.post(&request_string).send().await.unwrap();
+        println!("Reply for mapping request sent to node {}", caller);
+        let success = response.status();
+        println!("Reply for mapping request to node {} was {}", caller, success);
+        return Response::builder().status(success).body(Body::empty()).unwrap();
     }
     let delegate = NetworkMappingDelegates{
         caller: caller.clone(),
@@ -378,5 +385,39 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
         println!("Forwarding connection to node {}", node);
         state.http_client.post(&node_connection).send().await.unwrap();
     }
+    Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
+}
+
+async fn reply_map_connections(state: State<AppState>, Path((uuid, caller, already_visited_nodes)): Path<(String, String, String)>) -> impl IntoResponse {
+    let mut lock = state.connection_map.write().await;
+    let mut index_to_remove = None;
+    for index in 0..lock.len() {
+        let delegate = &mut lock[index];
+        if delegate.uuid == uuid {
+            let visited_nodes = already_visited_nodes.split(",").map(|node| node.to_string()).collect::<Vec<String>>();
+            delegate.collected_replies.extend(visited_nodes);
+            delegate.forwarded_nodes.retain(|node| node != &caller);
+            if delegate.forwarded_nodes.len() == 0 {
+                println!("All replies collected for node {}", caller);
+                delegate.collected_replies.push(state.name.clone());
+                delegate.collected_replies.sort();
+                delegate.collected_replies.dedup();
+
+                let caller = delegate.caller.clone();
+                let request_string= format!("http://{}:3001/reply_map_connections/{}/{}/{}", caller, uuid, state.name, delegate.collected_replies.join(","));
+
+                let response = state.http_client.post(&request_string).send().await.unwrap();
+                println!("Reply for mapping request sent to node {}", caller);
+                let success = response.status();
+                println!("Reply for mapping request to node {} was {}", caller, success);
+                index_to_remove = Some(index);
+            }
+            break
+        }
+    }
+    if let Some(index) = index_to_remove {
+        lock.remove(index);
+    }
+    drop(lock);
     Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
 }
