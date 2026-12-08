@@ -1,4 +1,4 @@
-use std::fmt::format;
+use std::fmt::{format, Display};
 use std::sync::Arc;
 use std::time::Duration;
 use axum::body::Body;
@@ -21,8 +21,9 @@ use tower_http::follow_redirect::policy::PolicyExt;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
+use crate::Caller::Node;
 
-type SharedStringVector = Arc<RwLock<Vec<String>>>;
+type SharedNodeVector = Arc<RwLock<Vec<NodeInfo>>>;
 
 #[derive(Debug, Clone)]
 struct NetworkMappingDelegates {
@@ -38,10 +39,37 @@ pub enum Caller{
     Channel(Sender<Vec<String>>),
 }
 
+#[derive(Debug,Clone)]
+struct NodeInfo{
+    name: String,
+    connection_state: ConnectionState
+}
+
+impl NodeInfo{
+    fn new(name: String, connection_state: ConnectionState) -> Self{
+        NodeInfo{
+            name, connection_state
+        }
+    }
+}
+
+impl Display for NodeInfo{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Node: {} - {:?}", self.name, self.connection_state)
+    }
+}
+
+#[derive(Debug,Clone)]
+pub enum ConnectionState{
+    Online,
+    Offline,
+    Uninitialized,
+}
+
 #[derive(Debug, Clone)]
 struct AppState {
     pub name: String,
-    pub connected_nodes: SharedStringVector,
+    pub connected_nodes: SharedNodeVector,
     pub nats_client: async_nats::Client,
     pub connection_allowed: Arc<RwLock<bool>>,
     pub http_client: reqwest::Client,
@@ -103,7 +131,7 @@ async fn main() {
                 eprintln!("Content: {}", node_response.text().await.unwrap());
                 continue;
             }
-            connected_nodes.push(node.to_string());
+            connected_nodes.push(NodeInfo::new(node.to_string(), ConnectionState::Uninitialized));
         }
     }else {
         let now = std::time::Instant::now();
@@ -136,7 +164,7 @@ async fn main() {
                 println!("Failed to establish connection to node {}", name);
                 continue;
             }
-            connected_nodes.push(name.to_string());
+            connected_nodes.push(NodeInfo::new(name.to_string(), ConnectionState::Uninitialized));
             replaced_edge_node = name.clone();
             let node_pool_to_steal = String::from("http://") +&name+":3001/get_connections";
             let node_response = client.get(node_pool_to_steal).send().await;
@@ -167,13 +195,13 @@ async fn main() {
                     );
                     if let Ok(response) = node_response1 {
                         if response.status().is_success() {
-                            connected_nodes.push(node1.to_string());
+                            connected_nodes.push(NodeInfo::new(node1.to_string(), ConnectionState::Uninitialized));
                             found = true;
                         }
                     }
                     if let Ok(response2) = node_response2 {
                         if response2.status().is_success() {
-                            connected_nodes.push(node2.to_string());
+                            connected_nodes.push(NodeInfo::new(node2.to_string(), ConnectionState::Uninitialized));
                             let elapsed_since_check_time = start_time_for_checks.elapsed();
                             found=true;
 
@@ -263,6 +291,22 @@ async fn main() {
     axum::serve(listener, app).await.unwrap();
 }
 
+async fn heartbeat_task(state: &AppState){
+    let client = reqwest::Client::new();
+    let heartbeat_req = ":3001/heartbeat/".to_owned() + state.name.as_str()+"/";
+
+    let lock = state.connected_nodes.read().await;
+    let mut futures = vec![];
+    for node in lock.iter() {
+        let actual_req = format!("http://{}{}", node, heartbeat_req);
+        futures.push(client.post(actual_req).send());
+    }
+    let responses = futures::future::join_all(futures).await;
+    for response in responses{
+    }
+
+}
+
 async fn check_if_connection_allowed(
     client: &Client,
     node: &str,
@@ -305,6 +349,8 @@ async fn check_if_connection_allowed(
     (allowed, node.to_string())
 }
 
+
+
 async fn establish_connection(State(state): State<AppState>, Path((isAnchor, name)): Path<(bool, String)>) -> impl IntoResponse {
 
     let mut allowed_lock = state.connection_allowed.write().await;
@@ -317,36 +363,36 @@ async fn establish_connection(State(state): State<AppState>, Path((isAnchor, nam
     }
     drop(allowed_lock);
     let mut lock = state.connected_nodes.write().await;
-    if lock.contains(&name) {
+    if node_info_contains(&lock, &name).await {
         println!("Already established connection to node {}", name);
         return Response::builder().status(StatusCode::CONFLICT).body(Body::from("Already established connection to node !")).unwrap();
     }
     println!("Connection to node {} established", &name);
     if lock.len() > 2 {
         let mut node_to_disconnect = random::<usize>() % lock.len();
-        if lock[node_to_disconnect] == name { node_to_disconnect += 1; };
+        if lock[node_to_disconnect].name == name { node_to_disconnect += 1; };
         if node_to_disconnect==lock.len() {
             node_to_disconnect = 0;
         }
 
         println!("Disconnecting node {} from node {}", &lock[node_to_disconnect], &state.name);
         let name_connected = lock[node_to_disconnect].clone();
-        lock.push(name.clone());
+        lock.push(NodeInfo::new(name.clone(), ConnectionState::Uninitialized));
         drop(lock);
-        let disconnect_allowed = has_indirect_path(&state, name_connected.clone()).await;
+        let disconnect_allowed = has_indirect_path(&state, name_connected.name.clone()).await;
 
         if disconnect_allowed {
-            let response = state.http_client.post("http://".to_string() + &name_connected+":3001/disconnect_from/"+&state.name).send().await.unwrap();
+            let response = state.http_client.post("http://".to_string() + &name_connected.name+":3001/disconnect_from/"+&state.name).send().await.unwrap();
             let mut lock = state.connected_nodes.write().await;
 
             if response.status() == StatusCode::OK{
-                lock.retain(|node| node != &name_connected);
+                lock.retain(|node| (node.name) != name_connected.name);
             }
             drop(lock);
         }
 
     }else {
-        lock.push(name.clone());
+        lock.push(NodeInfo::new(name.clone(), ConnectionState::Uninitialized));
     }
 
     Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
@@ -362,7 +408,7 @@ async fn disconnect_from(state: State<AppState>, Path(name): Path<String>) -> im
     println!("Connection was canceled to node {}", name);
     let mut lock = state.connected_nodes.write().await;
     if lock.len() >= 3 {
-        lock.retain(|x| *x != name);
+        lock.retain(|x| x.name != name);
         println!("Disconnecting node {}", &name);
         return Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap();
     }
@@ -372,7 +418,7 @@ async fn disconnect_from(state: State<AppState>, Path(name): Path<String>) -> im
 async fn get_connections(state: State<AppState>) -> impl IntoResponse {
     let lock = state.connected_nodes.read().await;
     println!("Current connections: {:?}", *lock);
-    lock.join(", ")
+    lock.iter().map(|info| info.name.to_string()).collect::<Vec<String>>().join(", ")
 }
 
 async fn is_connection_allowed(state: State<AppState>) -> impl IntoResponse {
@@ -432,7 +478,7 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
     let currently_connected_nodes = state.connected_nodes.read().await;
     let mut nodes_to_forward_to = Vec::new();
     for node in currently_connected_nodes.iter() {
-        if !already_visited_nodes.contains(node) {
+        if !already_visited_nodes.contains(&node.name) {
             nodes_to_forward_to.push(node.to_string());
         }
     }
@@ -525,4 +571,8 @@ fn dispatch_http_get(client: &Client, url: String) {
             eprintln!("Dispatch failed: {:?}", e);
         }
     });
+}
+
+async fn node_info_contains(node_infos: &RwLockWriteGuard<'_, Vec<NodeInfo>>, target_name: &str) -> bool {
+    node_infos.iter().any(|node| node.name == target_name)
 }
