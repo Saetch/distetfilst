@@ -6,6 +6,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use flume::Sender;
 use futures::future::join_all;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
@@ -25,6 +26,11 @@ struct NetworkMappingDelegates {
     pub uuid: String,
     pub forwarded_nodes: Vec<String>,
     pub collected_replies: Vec<String>,
+}
+
+pub enum Caller{
+    Node(String),
+    Channel(Sender<Vec<String>>),
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +245,7 @@ async fn main() {
         .route("/disconnect_from/{name}", post(disconnect_from))
         .route("/map_connections/{uuid}/{caller}/{already_visited_nodes}", post(map_connections))
         .route("/reply_map_connections/{uuid}/{caller}/{already_visited_nodes}", post(reply_map_connections))
+        .route("/scan_network", get(scan_network))
         .layer(TraceLayer::new_for_http())
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3001").await.unwrap();
@@ -388,6 +395,9 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
     Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
 }
 
+async fn scan_network(state: State<AppState>) -> impl IntoResponse {
+
+}
 async fn reply_map_connections(state: State<AppState>, Path((uuid, caller, already_visited_nodes)): Path<(String, String, String)>) -> impl IntoResponse {
     let mut lock = state.connection_map.write().await;
     let mut index_to_remove = None;
