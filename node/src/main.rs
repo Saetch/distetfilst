@@ -300,7 +300,7 @@ async fn main() {
 }
 
 async fn heartbeat_loop(state: &AppState){
-    let heartbeat_duration = Duration::from_secs(60);
+    let heartbeat_duration = Duration::from_secs(5);
     let mut interval = tokio::time::interval(heartbeat_duration);
     loop {
         interval.tick().await;
@@ -311,7 +311,7 @@ async fn heartbeat_loop(state: &AppState){
 
 async fn heartbeat_task(state: &AppState){
     let client = reqwest::Client::new();
-    let heartbeat_req = ":3001/heartbeat/".to_owned() + state.name.as_str()+"/";
+    let heartbeat_req = ":3001/heartbeat/".to_owned() + state.name.as_str();
 
     let lock = state.connected_nodes.read().await;
     let mut futures = vec![];
@@ -445,7 +445,9 @@ async fn establish_connection(State(state): State<AppState>, Path((isAnchor, nam
 
     }else {
         lock.push(NodeInfo::new(name.clone(), ConnectionState::Uninitialized));
+        drop(lock);
     }
+    heartbeat_task(&state).await;
 
     Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
 }
