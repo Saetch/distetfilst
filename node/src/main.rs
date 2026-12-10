@@ -279,6 +279,7 @@ async fn main() {
         .route("/map_connections/{uuid}/{caller}/{already_visited_nodes}", post(map_connections))
         .route("/reply_map_connections/{uuid}/{caller}/{already_visited_nodes}", post(reply_map_connections))
         .route("/scan_network", get(scan_network))
+        .route("/heartbeat/{name}", post(heartbeat))
         .layer(TraceLayer::new_for_http())
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3001").await.unwrap();
@@ -305,6 +306,14 @@ async fn heartbeat_task(state: &AppState){
     for response in responses{
     }
 
+}
+
+async fn heartbeat(State(state): State<AppState>, Path(name): Path<String> ) -> impl IntoResponse{
+    let mut lock = state.connected_nodes.write().await;
+    if let Some(node) = lock.iter_mut().find(|node| node.name == name) {
+        node.connection_state = ConnectionState::Online;
+    }
+   StatusCode::OK.into_response()
 }
 
 async fn check_if_connection_allowed(
