@@ -1,3 +1,4 @@
+use std::cmp::PartialEq;
 use std::fmt::{format, Display};
 use std::sync::Arc;
 use std::time::Duration;
@@ -298,7 +299,7 @@ async fn main() {
 }
 
 async fn heartbeat_loop(state: &AppState){
-    let heartbeat_duration = Duration::from_secs(5);
+    let heartbeat_duration = Duration::from_secs(60);
     let mut interval = tokio::time::interval(heartbeat_duration);
     loop {
         interval.tick().await;
@@ -314,9 +315,10 @@ async fn heartbeat_task(state: &AppState){
     let lock = state.connected_nodes.read().await;
     let mut futures = vec![];
     for node in lock.iter() {
-        let actual_req = format!("http://{}{}", node, heartbeat_req);
+        let actual_req = format!("http://{}{}", node.name, heartbeat_req);
         futures.push(send_with_target_name(actual_req, &client, node.name.clone()));
     }
+    drop(lock);
     let responses = futures::future::join_all(futures).await;
     for response in responses{
         let (name, response) = response;
@@ -479,7 +481,7 @@ async fn dispatch_network_scan(state: &AppState, ignored_connections: Vec<String
     let mut lock = state.connection_map.write().await;
     let mut nodes_to_forward_to = Vec::new();
     for node in currently_connected_nodes.iter() {
-        nodes_to_forward_to.push(node.to_string());
+        nodes_to_forward_to.push(node.name.to_string());
     }
     if nodes_to_forward_to.len() == 0 {
         return vec![state.name.clone()];
@@ -521,16 +523,36 @@ async fn dispatch_network_scan(state: &AppState, ignored_connections: Vec<String
     return result;
 }
 
+impl PartialEq for ConnectionState {
+    fn eq(&self, other: &Self) -> bool {
+        if self == &ConnectionState::Uninitialized && other == &ConnectionState::Uninitialized {
+            return true;
+        }
+        if self == &ConnectionState::Online && other == &ConnectionState::Online {
+            return true;
+        }
+        if self == &ConnectionState::Offline && other == &ConnectionState::Offline {
+            return true;
+        }
+        return false;
+    }
+}
+
 async fn map_connections(state: State<AppState>, Path((uuid, caller, already_visited_nodes)): Path<(String, String, String)>) -> impl IntoResponse {
     let mut lock = state.connection_map.write().await;
     let mut already_visited_nodes = already_visited_nodes.split(",").map(|node| node.to_string()).collect::<Vec<String>>();
     let currently_connected_nodes = state.connected_nodes.read().await;
     let mut nodes_to_forward_to = Vec::new();
+    println!("mapConnections");
     for node in currently_connected_nodes.iter() {
-        if !already_visited_nodes.contains(&node.name) {
+        println!("loop");
+        if !already_visited_nodes.contains(&node.name) && node.connection_state == ConnectionState::Online {
+            println!("success");
             nodes_to_forward_to.push(node.to_string());
+            println!("push");
         }
     }
+    println!("mapConnections");
     if nodes_to_forward_to.len() == 0 {
         let request_string= format!("http://{}:3001/reply_map_connections/{}/{}/{}", caller, uuid, state.name, state.name);
         let response = state.http_client.post(&request_string).send().await.unwrap();
@@ -539,6 +561,8 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
         println!("Reply for mapping request to node {} was {}", caller, success);
         return Response::builder().status(success).body(Body::empty()).unwrap();
     }
+    println!("mapConnections");
+
     let caller = Caller::Node(caller);
     let delegate = NetworkMappingDelegates{
         caller: caller.clone(),
@@ -546,14 +570,20 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
         forwarded_nodes: nodes_to_forward_to.clone(),
         collected_replies: vec![],
     };
+    println!("mapConnections");
+
     lock.push(delegate);
     already_visited_nodes.push(state.name.clone());
     drop(lock);
+    println!("mapConnections");
+
     for node in nodes_to_forward_to {
         let node_connection = String::from("http://") +&node+":3001/map_connections/"+&uuid+"/"+&state.name.clone()+"/"+&already_visited_nodes.join(",");
         println!("Forwarding connection to node {}", node);
         state.http_client.post(&node_connection).send().await.unwrap();
     }
+    println!("mapConnections");
+
     Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
 }
 
@@ -605,19 +635,24 @@ async fn reply_map_connections(state: State<AppState>, Path((uuid, caller, alrea
 
 
 fn dispatch_http_post(client: &Client, url: String) {
+    println!("Dispatching to url: {:?}", url);
     let client = client.clone();
     tokio::spawn(async move {
-        if let Err(e) = client.post(url).send().await {
+        if let Err(e) = client.post(url.clone()).send().await {
             eprintln!("Dispatch failed: {:?}", e);
+            println!("Dispatch for url: {:?}", url);
         }
     });
 }
 
 fn dispatch_http_get(client: &Client, url: String) {
+    println!("Dispatching to url: {:?}", url);
     let client = client.clone();
     tokio::spawn(async move {
-        if let Err(e) = client.get(url).send().await {
+        if let Err(e) = client.get(url.clone()).send().await {
             eprintln!("Dispatch failed: {:?}", e);
+            println!("Dispatch for url: {:?}", url);
+
         }
     });
 }
