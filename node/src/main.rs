@@ -481,7 +481,9 @@ async fn dispatch_network_scan(state: &AppState, ignored_connections: Vec<String
     let mut lock = state.connection_map.write().await;
     let mut nodes_to_forward_to = Vec::new();
     for node in currently_connected_nodes.iter() {
-        nodes_to_forward_to.push(node.name.to_string());
+        if node.connection_state == ConnectionState::Online{
+            nodes_to_forward_to.push(node.name.to_string());
+        }
     }
     if nodes_to_forward_to.len() == 0 {
         return vec![state.name.clone()];
