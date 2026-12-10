@@ -289,7 +289,22 @@ async fn main() {
     client.post(bootstrap_target+"connection_completed/"+ &host_name+"/"+&replaced_edge_node).send().await.unwrap();
     let elapsed = start_time.elapsed();
     println!("Time elapsed for bootstrap notification: {:?}", elapsed);
-    axum::serve(listener, app).await.unwrap();
+    let heartbeat_loop = heartbeat_loop(&state);
+    let axum_serv = axum::serve(listener, app);
+    tokio::select! {
+        _ = heartbeat_loop => {},
+        return_value = axum_serv => { println!("{:?}", return_value); },
+    }
+}
+
+async fn heartbeat_loop(state: &AppState){
+    let heartbeat_duration = Duration::from_secs(5);
+    let mut interval = tokio::time::interval(heartbeat_duration);
+    loop {
+        interval.tick().await;
+        heartbeat_task(state).await;
+        println!("Heartbeat task finished");
+    }
 }
 
 async fn heartbeat_task(state: &AppState){
@@ -300,12 +315,37 @@ async fn heartbeat_task(state: &AppState){
     let mut futures = vec![];
     for node in lock.iter() {
         let actual_req = format!("http://{}{}", node, heartbeat_req);
-        futures.push(client.post(actual_req).send());
+        futures.push(send_with_target_name(actual_req, &client, node.name.clone()));
     }
     let responses = futures::future::join_all(futures).await;
     for response in responses{
+        let (name, response) = response;
+        match response {
+            Ok(response)  => {
+                let text = response.text().await.unwrap();
+                let mut lock = state.connected_nodes.write().await;
+                for node in lock.iter_mut() {
+                    if node.name == text {
+                        node.connection_state = ConnectionState::Online;
+                    }
+                }
+            },
+            Err(e) => {
+                let mut lock = state.connected_nodes.write().await;
+                for node in lock.iter_mut() {
+                    if node.name == name {
+                        node.connection_state = ConnectionState::Offline;
+                    }
+                }
+                eprintln!("Error while sending heartbeat to node {}: {:?}", name, e);
+            },
+        }
     }
 
+}
+
+async fn send_with_target_name(actual_req: String, client: &Client, target_name: String) -> (String, Result<reqwest::Response, reqwest::Error>) {
+    (target_name, client.post(actual_req).send().await)
 }
 
 async fn heartbeat(State(state): State<AppState>, Path(name): Path<String> ) -> impl IntoResponse{
@@ -313,7 +353,7 @@ async fn heartbeat(State(state): State<AppState>, Path(name): Path<String> ) -> 
     if let Some(node) = lock.iter_mut().find(|node| node.name == name) {
         node.connection_state = ConnectionState::Online;
     }
-   StatusCode::OK.into_response()
+   (StatusCode::OK, state.name).into_response()
 }
 
 async fn check_if_connection_allowed(
