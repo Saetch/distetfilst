@@ -279,6 +279,7 @@ async fn main() {
         .route("/disconnect_from/{name}", post(disconnect_from))
         .route("/map_connections/{uuid}/{caller}/{already_visited_nodes}", post(map_connections))
         .route("/reply_map_connections/{uuid}/{caller}/{already_visited_nodes}", post(reply_map_connections))
+        .route("/connection_info", get(connection_info))
         .route("/scan_network", get(scan_network))
         .route("/heartbeat/{name}", post(heartbeat))
         .layer(TraceLayer::new_for_http())
@@ -647,4 +648,13 @@ fn dispatch_http_get(client: &Client, url: String) {
 
 async fn node_info_contains(node_infos: &RwLockWriteGuard<'_, Vec<NodeInfo>>, target_name: &str) -> bool {
     node_infos.iter().any(|node| node.name == target_name)
+}
+
+async fn connection_info(State(state): State<AppState>) -> impl IntoResponse {
+    let lock = state.connected_nodes.read().await;
+    let mut ret = "".to_string();
+    for node in lock.iter() {
+        ret += format!("{} - {:?} /n", node.name, node.connection_state).as_str();
+    }
+    Response::builder().status(StatusCode::OK).body(Body::from(ret)).unwrap()
 }
