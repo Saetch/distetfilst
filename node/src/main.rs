@@ -60,7 +60,7 @@ impl Display for NodeInfo{
     }
 }
 
-#[derive(Debug,Clone)]
+#[derive(Debug,Clone, PartialEq)]
 pub enum ConnectionState{
     Online,
     Offline,
@@ -523,20 +523,6 @@ async fn dispatch_network_scan(state: &AppState, ignored_connections: Vec<String
     return result;
 }
 
-impl PartialEq for ConnectionState {
-    fn eq(&self, other: &Self) -> bool {
-        if self == &ConnectionState::Uninitialized && other == &ConnectionState::Uninitialized {
-            return true;
-        }
-        if self == &ConnectionState::Online && other == &ConnectionState::Online {
-            return true;
-        }
-        if self == &ConnectionState::Offline && other == &ConnectionState::Offline {
-            return true;
-        }
-        return false;
-    }
-}
 
 async fn map_connections(state: State<AppState>, Path((uuid, caller, already_visited_nodes)): Path<(String, String, String)>) -> impl IntoResponse {
     let mut lock = state.connection_map.write().await;
@@ -548,7 +534,7 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
         println!("loop");
         if !already_visited_nodes.contains(&node.name) && node.connection_state == ConnectionState::Online {
             println!("success");
-            nodes_to_forward_to.push(node.to_string());
+            nodes_to_forward_to.push(node.name.to_string());
             println!("push");
         }
     }
