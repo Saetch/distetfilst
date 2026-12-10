@@ -310,7 +310,7 @@ async fn heartbeat_loop(state: &AppState){
 }
 
 async fn heartbeat_task(state: &AppState){
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
     let heartbeat_req = ":3001/heartbeat/".to_owned() + state.name.as_str();
 
     let lock = state.connected_nodes.read().await;
@@ -601,11 +601,8 @@ async fn reply_map_connections(state: State<AppState>, Path((uuid, caller, alrea
                 match caller {
                     Caller::Node(caller) => {
                         let request_string= format!("http://{}:3001/reply_map_connections/{}/{}/{}", caller, uuid, state.name, delegate.collected_replies.join(","));
+                        dispatch_http_post(&state.http_client, request_string);
 
-                        let response = state.http_client.post(&request_string).send().await.unwrap();
-                        println!("Reply for mapping request sent to node {}", caller);
-                        let success = response.status();
-                        println!("Reply for mapping request to node {} was {}", caller, success);
                     }
                     Caller::Channel(channel) => {
                         channel.send(delegate.collected_replies.clone()).expect("Channel died?!");
