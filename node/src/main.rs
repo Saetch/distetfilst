@@ -325,7 +325,14 @@ async fn heartbeat_task(state: &AppState){
         let (name, response) = response;
         match response {
             Ok(response)  => {
-                let text = response.text().await.unwrap();
+                let text = response.text().await;
+                let text = match text {
+                    Ok(content) => content,
+                    Err(error) => {
+                        eprintln!("{:?}", error);
+                        continue;
+                    }
+                };
                 let mut lock = state.connected_nodes.write().await;
                 for node in lock.iter_mut() {
                     if node.name == text {
@@ -488,6 +495,7 @@ async fn dispatch_network_scan(state: &AppState, ignored_connections: Vec<String
             nodes_to_forward_to.push(node.name.to_string());
         }
     }
+    drop(currently_connected_nodes);
     if nodes_to_forward_to.len() == 0 {
         return vec![state.name.clone()];
     }
@@ -504,6 +512,9 @@ async fn dispatch_network_scan(state: &AppState, ignored_connections: Vec<String
         }
         forwarded_nodes.push(node);
 
+    }
+    if forwarded_nodes.is_empty() {
+        return vec![state.name.clone()];
     }
     let delegate = NetworkMappingDelegates{
         caller: caller.clone(),
@@ -530,9 +541,9 @@ async fn dispatch_network_scan(state: &AppState, ignored_connections: Vec<String
 
 
 async fn map_connections(state: State<AppState>, Path((uuid, caller, already_visited_nodes)): Path<(String, String, String)>) -> impl IntoResponse {
+    let currently_connected_nodes = state.connected_nodes.read().await;
     let mut lock = state.connection_map.write().await;
     let mut already_visited_nodes = already_visited_nodes.split(",").map(|node| node.to_string()).collect::<Vec<String>>();
-    let currently_connected_nodes = state.connected_nodes.read().await;
     let mut nodes_to_forward_to = Vec::new();
     println!("mapConnections");
     for node in currently_connected_nodes.iter() {
@@ -543,14 +554,12 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
             println!("push");
         }
     }
+    drop(currently_connected_nodes);
     println!("mapConnections");
-    if nodes_to_forward_to.len() == 0 {
+    if nodes_to_forward_to.len() == 0 || lock.iter().any(|de| de.uuid == uuid)  {
         let request_string= format!("http://{}:3001/reply_map_connections/{}/{}/{}", caller, uuid, state.name, state.name);
-        let response = state.http_client.post(&request_string).send().await.unwrap();
-        println!("Reply for mapping request sent to node {}", caller);
-        let success = response.status();
-        println!("Reply for mapping request to node {} was {}", caller, success);
-        return Response::builder().status(success).body(Body::empty()).unwrap();
+        dispatch_http_post(&state.http_client, request_string);
+        return StatusCode::OK.into_response();
     }
     println!("mapConnections");
 
@@ -571,7 +580,7 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
     for node in nodes_to_forward_to {
         let node_connection = String::from("http://") +&node+":3001/map_connections/"+&uuid+"/"+&state.name.clone()+"/"+&already_visited_nodes.join(",");
         println!("Forwarding connection to node {}", node);
-        state.http_client.post(&node_connection).send().await.unwrap();
+        dispatch_http_post(&state.http_client, node_connection);
     }
     println!("mapConnections");
 
