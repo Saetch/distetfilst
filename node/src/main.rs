@@ -66,10 +66,65 @@ pub enum ConnectionState{
 struct AppState {
     pub name: String,
     pub connected_nodes: SharedNodeVector,
-    pub nats_client: async_nats::Client,
+    pub observer: Observer,
     pub connection_allowed: Arc<RwLock<bool>>,
     pub http_client: reqwest::Client,
     pub connection_map: Arc<RwLock<Vec<NetworkMappingDelegates>>>
+}
+
+const OBSERVABILITY_SUBJECT: &str = "system.state";
+
+#[derive(Debug, Clone)]
+struct Observer {
+    node: String,
+    sender: Sender<String>,
+}
+
+impl Observer {
+    fn new(node: String, nats_target: String) -> Self {
+        let (sender, receiver) = flume::bounded::<String>(4096);
+        tokio::spawn(async move {
+            let client = loop {
+                match async_nats::connect(&nats_target).await {
+                    Ok(client) => break client,
+                    Err(error) => {
+                        eprintln!("NATS connection failed: {:?}", error);
+                        sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            };
+            while let Ok(event) = receiver.recv_async().await {
+                if let Err(error) = client.publish(OBSERVABILITY_SUBJECT, event.into()).await {
+                    eprintln!("NATS observability publish failed: {:?}", error);
+                }
+            }
+        });
+        Self { node, sender }
+    }
+
+    fn emit(&self, event: &str, detail: String) {
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+        let message = format!("timestamp_ms={} node={:?} event={} {}", timestamp_ms, self.node, event, detail);
+        if let Err(error) = self.sender.try_send(message) {
+            eprintln!("NATS observability event dropped: {}", error);
+        }
+    }
+
+    fn added(&self, peer: &str) {
+        self.emit("connection_added", format!("peer={:?} state=Uninitialized", peer));
+    }
+
+    fn transition(&self, node: &mut NodeInfo, next: ConnectionState) {
+        if node.connection_state != next {
+            self.emit("connection_state_changed", format!("peer={:?} from={:?} to={:?}", node.name, node.connection_state, next));
+            node.connection_state = next;
+        }
+    }
+
+    fn error(&self, operation: &str, detail: impl std::fmt::Debug) {
+        self.emit("error", format!("operation={} detail={:?}", operation, detail));
+    }
 }
 
 #[tokio::main (flavor = "current_thread")]
@@ -81,6 +136,8 @@ async fn main() {
     let host_name = std::env::var("HOSTNAME").unwrap();
     let bootstrap_target = std::env::var("BOOTSTRAP_TARGET").unwrap_or("http://bootstrap_container:3000/".to_string());
     let nats_target = std::env::var("NATS_TARGET").unwrap_or("nats-seed:4222".to_string());
+    let observer = Observer::new(host_name.clone(), nats_target);
+    observer.emit("node_started", String::new());
     println!("Host name: {}", host_name);
     println!("Bootstrap target: {}", bootstrap_target);
     let client = reqwest::Client::new();
@@ -92,6 +149,7 @@ async fn main() {
         match client.post(&bootstrap_target_signup).send().await {
             Ok(response) => break response,
             Err(error) => {
+                observer.error("bootstrap_signup", &error);
                 eprintln!(
                     "[SIGNUP ERROR] After {:?}: {:?}",
                     start.elapsed(),
@@ -103,10 +161,12 @@ async fn main() {
         }
     };
     while response.status() != reqwest::StatusCode::OK {
-        response = client.post(&bootstrap_target_signup).send().await.unwrap();
+        observer.error("bootstrap_signup_status", response.status());
+        response = client.post(&bootstrap_target_signup).send().await.map_err(|error| { observer.error("bootstrap_signup", &error); error }).unwrap();
         println!("Retrying connection to bootstrap container ...");
     }
-    let text = response.text().await.unwrap();
+    let text = response.text().await.map_err(|error| { observer.error("bootstrap_response", &error); error }).unwrap();
+    observer.emit("bootstrap_registered", String::new());
     let elapsed = start_time.elapsed();
     println!("Time elapsed for bootstrap-gate: {:?}", elapsed);
     let node_list = text.split(", ").collect::<Vec<&str>>();
@@ -119,21 +179,24 @@ async fn main() {
             let establish_connection = String::from("http://") +node+":3001/establish_connection/false/"+&host_name;
             println!("Connecting to {}", establish_connection);
 
-            let node_response = client.post(establish_connection).send().await.unwrap();
+            let node_response = client.post(establish_connection).send().await.map_err(|error| { observer.error("establish_connection", &error); error }).unwrap();
             println!("Response: {:?}", node_response);
             if node_response.status() != reqwest::StatusCode::OK {
+                observer.error("establish_connection", (node, node_response.status()));
                 println!("Failed to establish connection to node {}", node);
                 eprintln!("Status: {}", node_response.status());
                 eprintln!("Content: {}", node_response.text().await.unwrap());
                 continue;
             }
             connected_nodes.push(NodeInfo::new(node.to_string(), ConnectionState::Uninitialized));
+            observer.added(node);
         }
     }else {
+        observer.emit("rewiring_setup_started", String::new());
         let now = std::time::Instant::now();
         let edge_nodes_request = format!("{}get_edge_nodes", bootstrap_target);
-        let edge_request_response = client.get(&edge_nodes_request).send().await.unwrap();
-        let text = edge_request_response.text().await.unwrap();
+        let edge_request_response = client.get(&edge_nodes_request).send().await.map_err(|error| { observer.error("get_edge_nodes", &error); error }).unwrap();
+        let text = edge_request_response.text().await.map_err(|error| { observer.error("get_edge_nodes_body", &error); error }).unwrap();
         let node_list = text.split(", ").collect::<Vec<&str>>();
         let random_start_index = random::<usize>() % node_list.len();
         let mut futures = FuturesUnordered::new();
@@ -143,7 +206,7 @@ async fn main() {
             if node == host_name{
                 continue;
             }
-            futures.push(check_if_connection_allowed(&client, node));
+            futures.push(check_if_connection_allowed(&client, node, &observer));
 
         }
         let _elapse = start_time.elapsed();
@@ -155,17 +218,20 @@ async fn main() {
             }
             let _medium_time = Instant::now();
             let establish_connection = String::from("http://") + &name +":3001/establish_connection/true/"+&host_name;
-            let node_response = client.post(establish_connection).send().await.unwrap();
+            let node_response = client.post(establish_connection).send().await.map_err(|error| { observer.error("establish_connection", &error); error }).unwrap();
             if node_response.status() != reqwest::StatusCode::OK {
+                observer.error("establish_connection", (&name, node_response.status()));
                 println!("Failed to establish connection to node {}", name);
                 continue;
             }
             connected_nodes.push(NodeInfo::new(name.to_string(), ConnectionState::Uninitialized));
+            observer.added(&name);
             replaced_edge_node = name.clone();
             let node_pool_to_steal = String::from("http://") +&name+":3001/get_connections";
             let node_response = client.get(node_pool_to_steal).send().await;
             let elapse = start_time.elapsed();
             println!("Time elapsed for establishing connection to node and getting steal pool {:?}", elapse);
+            if let Err(error) = &node_response { observer.error("get_connections", (&name, error)); }
             if let Ok(response) = node_response {
                 let start_time_for_checks = std::time::Instant::now();
                 if let Ok(content) = response.text().await {
@@ -189,15 +255,24 @@ async fn main() {
                         node2,
                         node_response2.as_ref().map(|r| r.status())
                     );
+                    for (peer, result) in [(node1, &node_response1), (node2, &node_response2)] {
+                        match result {
+                            Err(error) => observer.error("steal_connection", (peer, error)),
+                            Ok(response) if !response.status().is_success() => observer.error("steal_connection", (peer, response.status())),
+                            _ => {}
+                        }
+                    }
                     if let Ok(response) = node_response1 {
                         if response.status().is_success() {
                             connected_nodes.push(NodeInfo::new(node1.to_string(), ConnectionState::Uninitialized));
+                            observer.added(node1);
                             found = true;
                         }
                     }
                     if let Ok(response2) = node_response2 {
                         if response2.status().is_success() {
                             connected_nodes.push(NodeInfo::new(node2.to_string(), ConnectionState::Uninitialized));
+                            observer.added(node2);
                             let elapsed_since_check_time = start_time_for_checks.elapsed();
                             found=true;
 
@@ -217,6 +292,7 @@ async fn main() {
         let elapsed = start_time.elapsed();
         println!("Time elapsed for initial node configuration: {:?}", elapsed);
         if !found{
+            observer.error("initial_setup", "No eligible neighbor found!");
             panic!("No eligible neighbor found!");
         }
     }
@@ -224,42 +300,12 @@ async fn main() {
 
 
 
-    // --------------
-    let start_time = Instant::now();
-
-    let nats_client = loop {
-        let attempt_start = Instant::now();
-
-        match async_nats::connect(&nats_target).await {
-            Ok(client) => {
-                println!(
-                    "NATS connected after {:?}",
-                    attempt_start.elapsed()
-                );
-                break client;
-            }
-            Err(error) => {
-                eprintln!(
-                    "NATS connection to {} failed after {:?}: {:?}",
-                    nats_target,
-                    attempt_start.elapsed(),
-                    error
-                );
-
-                sleep(Duration::from_millis(250)).await;
-            }
-        }
-    };
-
-    println!(
-        "Time elapsed for NATS configuration: {:?}",
-        start_time.elapsed()
-    );
+    observer.emit("initial_setup_completed", format!("neighbors={:?} replaced_edge_node={:?}", connected_nodes, replaced_edge_node));
     let start_time = std::time::Instant::now();
     let state = AppState {
         name: host_name.clone(),
         connected_nodes: Arc::new(RwLock::new(connected_nodes)),
-        nats_client,
+        observer: observer.clone(),
         connection_allowed: Arc::new(RwLock::new(true)),
         http_client: client.clone(),
         connection_map: Arc::new(RwLock::new(Vec::new())),
@@ -279,18 +325,22 @@ async fn main() {
         .route("/heartbeat/{name}", post(heartbeat))
         .layer(TraceLayer::new_for_http())
         .with_state(state.clone());
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3001").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3001").await.map_err(|error| { observer.error("bind_listener", &error); error }).unwrap();
     let elapsed = start_time.elapsed();
     println!("Time elapsed for axum config: {:?}", elapsed);
     let start_time = std::time::Instant::now();
-    client.post(bootstrap_target+"connection_completed/"+ &host_name+"/"+&replaced_edge_node).send().await.unwrap();
+    client.post(bootstrap_target+"connection_completed/"+ &host_name+"/"+&replaced_edge_node).send().await.map_err(|error| { observer.error("connection_completed", &error); error }).unwrap();
+    observer.emit("node_ready", String::new());
     let elapsed = start_time.elapsed();
     println!("Time elapsed for bootstrap notification: {:?}", elapsed);
     let heartbeat_loop = heartbeat_loop(&state);
     let axum_serv = axum::serve(listener, app);
     tokio::select! {
         _ = heartbeat_loop => {},
-        return_value = axum_serv => { println!("{:?}", return_value); },
+        return_value = axum_serv => {
+            if let Err(error) = &return_value { observer.error("axum_server", error); }
+            println!("{:?}", return_value);
+        },
     }
 }
 
@@ -324,6 +374,7 @@ async fn heartbeat_task(state: &AppState){
                 let text = match text {
                     Ok(content) => content,
                     Err(error) => {
+                        state.observer.error("heartbeat_response", (&name, &error));
                         eprintln!("{:?}", error);
                         continue;
                     }
@@ -331,7 +382,7 @@ async fn heartbeat_task(state: &AppState){
                 let mut lock = state.connected_nodes.write().await;
                 for node in lock.iter_mut() {
                     if node.name == text {
-                        node.connection_state = ConnectionState::Online;
+                        state.observer.transition(node, ConnectionState::Online);
                     }
                 }
             },
@@ -339,7 +390,10 @@ async fn heartbeat_task(state: &AppState){
                 let mut lock = state.connected_nodes.write().await;
                 for node in lock.iter_mut() {
                     if node.name == name {
-                        node.connection_state = ConnectionState::Offline;
+                        if node.connection_state != ConnectionState::Offline {
+                            state.observer.error("heartbeat", (&name, &e));
+                        }
+                        state.observer.transition(node, ConnectionState::Offline);
                     }
                 }
                 eprintln!("Error while sending heartbeat to node {}: {:?}", name, e);
@@ -356,14 +410,15 @@ async fn send_with_target_name(actual_req: String, client: &Client, target_name:
 async fn heartbeat(State(state): State<AppState>, Path(name): Path<String> ) -> impl IntoResponse{
     let mut lock = state.connected_nodes.write().await;
     if let Some(node) = lock.iter_mut().find(|node| node.name == name) {
-        node.connection_state = ConnectionState::Online;
+        state.observer.transition(node, ConnectionState::Online);
     }
-   (StatusCode::OK, state.name).into_response()
+    (StatusCode::OK, state.name).into_response()
 }
 
 async fn check_if_connection_allowed(
     client: &Client,
     node: &str,
+    observer: &Observer,
 ) -> (bool, String) {
     let start = Instant::now();
 
@@ -386,6 +441,7 @@ async fn check_if_connection_allowed(
         }
 
         Err(e) => {
+            observer.error("check_connection_allowed", (node, &e));
             eprintln!(
                 "[HTTP ERROR] {} after {:?}: {:?}",
                 node, start.elapsed(), e
@@ -413,6 +469,9 @@ async fn establish_connection(State(state): State<AppState>, Path((isAnchor, nam
         return response;
     }
     if isAnchor {
+        if *allowed_lock {
+            state.observer.emit("anchor_permission_changed", format!("peer={:?} from=true to=false", name));
+        }
         *allowed_lock = false;
     }
     drop(allowed_lock);
@@ -432,21 +491,33 @@ async fn establish_connection(State(state): State<AppState>, Path((isAnchor, nam
         println!("Disconnecting node {} from node {}", &lock[node_to_disconnect], &state.name);
         let name_connected = lock[node_to_disconnect].clone();
         lock.push(NodeInfo::new(name.clone(), ConnectionState::Uninitialized));
+        state.observer.added(&name);
         drop(lock);
+        state.observer.emit("rewiring_started", format!("new_peer={:?} old_peer={:?}", name, name_connected.name));
         let disconnect_allowed = has_indirect_path(&state, name_connected.name.clone()).await;
 
         if disconnect_allowed {
-            let response = state.http_client.post("http://".to_string() + &name_connected.name+":3001/disconnect_from/"+&state.name).send().await.unwrap();
+            let response = state.http_client.post("http://".to_string() + &name_connected.name+":3001/disconnect_from/"+&state.name).send().await.map_err(|error| { state.observer.error("rewiring_disconnect", &error); error }).unwrap();
             let mut lock = state.connected_nodes.write().await;
 
             if response.status() == StatusCode::OK{
+                let previous_len = lock.len();
                 lock.retain(|node| (node.name) != name_connected.name);
+                if lock.len() != previous_len {
+                    state.observer.emit("connection_removed", format!("peer={:?} reason=rewiring", name_connected.name));
+                }
+                state.observer.emit("rewiring_completed", format!("new_peer={:?} old_peer={:?}", name, name_connected.name));
+            } else {
+                state.observer.error("rewiring_disconnect", (&name_connected.name, response.status()));
             }
             drop(lock);
+        } else {
+            state.observer.emit("rewiring_skipped", format!("old_peer={:?} reason=no_indirect_path", name_connected.name));
         }
 
     }else {
         lock.push(NodeInfo::new(name.clone(), ConnectionState::Uninitialized));
+        state.observer.added(&name);
         drop(lock);
     }
     heartbeat_task(&state).await;
@@ -464,10 +535,15 @@ async fn disconnect_from(state: State<AppState>, Path(name): Path<String>) -> im
     println!("Connection was canceled to node {}", name);
     let mut lock = state.connected_nodes.write().await;
     if lock.len() >= 3 {
+        let previous_len = lock.len();
         lock.retain(|x| x.name != name);
+        if lock.len() != previous_len {
+            state.observer.emit("connection_removed", format!("peer={:?} reason=disconnect_request", name));
+        }
         println!("Disconnecting node {}", &name);
         return Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap();
     }
+    state.observer.emit("disconnect_rejected", format!("peer={:?} reason=minimum_connections", name));
     return Response::builder().status(StatusCode::LOCKED).body(Body::empty()).unwrap();
 }
 
@@ -526,7 +602,7 @@ async fn dispatch_network_scan(state: &AppState, ignored_connections: Vec<String
         }
         let node_connection = String::from("http://") +&node+":3001/map_connections/"+&uuid+"/"+&state.name.clone()+"/"+&already_visited_nodes.join(",");
         println!("Forwarding connection to node {}", node);
-        dispatch_http_post(&state.http_client, node_connection);
+        dispatch_http_post(&state.http_client, &state.observer, node_connection);
     }
 
 
@@ -548,7 +624,7 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
     drop(currently_connected_nodes);
     if nodes_to_forward_to.len() == 0 || lock.iter().any(|de| de.uuid == uuid)  {
         let request_string= format!("http://{}:3001/reply_map_connections/{}/{}/{}", caller, uuid, state.name, state.name);
-        dispatch_http_post(&state.http_client, request_string);
+        dispatch_http_post(&state.http_client, &state.observer, request_string);
         return StatusCode::OK.into_response();
     }
     let caller = Caller::Node(caller);
@@ -564,7 +640,7 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
     for node in nodes_to_forward_to {
         let node_connection = String::from("http://") +&node+":3001/map_connections/"+&uuid+"/"+&state.name.clone()+"/"+&already_visited_nodes.join(",");
         println!("Forwarding connection to node {}", node);
-        dispatch_http_post(&state.http_client, node_connection);
+        dispatch_http_post(&state.http_client, &state.observer, node_connection);
     }
     Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
 }
@@ -592,7 +668,7 @@ async fn reply_map_connections(state: State<AppState>, Path((uuid, caller, alrea
                 match caller {
                     Caller::Node(caller) => {
                         let request_string= format!("http://{}:3001/reply_map_connections/{}/{}/{}", caller, uuid, state.name, delegate.collected_replies.join(","));
-                        dispatch_http_post(&state.http_client, request_string);
+                        dispatch_http_post(&state.http_client, &state.observer, request_string);
 
                     }
                     Caller::Channel(channel) => {
@@ -613,11 +689,13 @@ async fn reply_map_connections(state: State<AppState>, Path((uuid, caller, alrea
 }
 
 
-fn dispatch_http_post(client: &Client, url: String) {
+fn dispatch_http_post(client: &Client, observer: &Observer, url: String) {
     println!("Dispatching to url: {:?}", url);
     let client = client.clone();
+    let observer = observer.clone();
     tokio::spawn(async move {
         if let Err(e) = client.post(url.clone()).send().await {
+            observer.error("dispatch_http_post", (&url, &e));
             eprintln!("Dispatch failed: {:?}", e);
             println!("Dispatch for url: {:?}", url);
         }
