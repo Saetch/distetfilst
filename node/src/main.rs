@@ -1,5 +1,5 @@
 use std::cmp::PartialEq;
-use std::fmt::{format, Display};
+use std::fmt::Display;
 use std::sync::Arc;
 use std::time::Duration;
 use axum::body::Body;
@@ -9,20 +9,15 @@ use axum::Json;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use flume::Sender;
-use futures::future::join_all;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use tokio::sync::{RwLock, RwLockWriteGuard};
 use rand::random;
 use reqwest::Client;
-use rustc_hash::FxHashMap;
-use serde::Serialize;
 use tokio::time::{sleep, Instant};
-use tower_http::follow_redirect::policy::PolicyExt;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
-use crate::Caller::Node;
 
 type SharedNodeVector = Arc<RwLock<Vec<NodeInfo>>>;
 
@@ -151,14 +146,14 @@ async fn main() {
             futures.push(check_if_connection_allowed(&client, node));
 
         }
-        let elapse = start_time.elapsed();
+        let _elapse = start_time.elapsed();
         let mut found = false;
         println!("Time elapsed for creating futures first: {:?}", elapsed);
         while let Some((success, name)) = futures.next().await {
             if !success{
                 continue;
             }
-            let medium_time = Instant::now();
+            let _medium_time = Instant::now();
             let establish_connection = String::from("http://") + &name +":3001/establish_connection/true/"+&host_name;
             let node_response = client.post(establish_connection).send().await.unwrap();
             if node_response.status() != reqwest::StatusCode::OK {
@@ -503,7 +498,7 @@ async fn dispatch_network_scan(state: &AppState, ignored_connections: Vec<String
     let caller = Caller::Channel(sender);
     let uuid = String::from(Uuid::new_v4());
 
-    let mut already_visited_nodes = vec![state.name.clone()];
+    let already_visited_nodes = vec![state.name.clone()];
     let mut forwarded_nodes = Vec::new();
 
     for node in nodes_to_forward_to {
@@ -545,24 +540,17 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
     let mut lock = state.connection_map.write().await;
     let mut already_visited_nodes = already_visited_nodes.split(",").map(|node| node.to_string()).collect::<Vec<String>>();
     let mut nodes_to_forward_to = Vec::new();
-    println!("mapConnections");
     for node in currently_connected_nodes.iter() {
-        println!("loop");
         if !already_visited_nodes.contains(&node.name) && node.connection_state == ConnectionState::Online {
-            println!("success");
             nodes_to_forward_to.push(node.name.to_string());
-            println!("push");
         }
     }
     drop(currently_connected_nodes);
-    println!("mapConnections");
     if nodes_to_forward_to.len() == 0 || lock.iter().any(|de| de.uuid == uuid)  {
         let request_string= format!("http://{}:3001/reply_map_connections/{}/{}/{}", caller, uuid, state.name, state.name);
         dispatch_http_post(&state.http_client, request_string);
         return StatusCode::OK.into_response();
     }
-    println!("mapConnections");
-
     let caller = Caller::Node(caller);
     let delegate = NetworkMappingDelegates{
         caller: caller.clone(),
@@ -570,20 +558,14 @@ async fn map_connections(state: State<AppState>, Path((uuid, caller, already_vis
         forwarded_nodes: nodes_to_forward_to.clone(),
         collected_replies: vec![],
     };
-    println!("mapConnections");
-
     lock.push(delegate);
     already_visited_nodes.push(state.name.clone());
     drop(lock);
-    println!("mapConnections");
-
     for node in nodes_to_forward_to {
         let node_connection = String::from("http://") +&node+":3001/map_connections/"+&uuid+"/"+&state.name.clone()+"/"+&already_visited_nodes.join(",");
         println!("Forwarding connection to node {}", node);
         dispatch_http_post(&state.http_client, node_connection);
     }
-    println!("mapConnections");
-
     Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
 }
 
